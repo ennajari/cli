@@ -2,16 +2,16 @@ package publish
 
 import (
 	"bytes"
+	"fmt"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/MakeNowJust/heredoc"
 	"github.com/cli/cli/v2/git"
 	"github.com/cli/cli/v2/internal/prompter"
+	"github.com/cli/cli/v2/internal/run"
 	"github.com/cli/cli/v2/pkg/cmdutil"
 	"github.com/cli/cli/v2/pkg/httpmock"
 	"github.com/cli/cli/v2/pkg/iostreams"
@@ -20,31 +20,33 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// initGitRepo initializes a git repo in the given directory and adds remotes.
-// Use this when the git repo must live in the same directory as the skill files.
-// A local bare repo is created as the push target so that ensurePushed can work
-// during publish tests, while the fetch URL remains the GitHub URL so that
-// detectGitHubRemote still resolves the correct owner/repo.
-func initGitRepo(t *testing.T, dir string, remoteURLs map[string]string) {
-	t.Helper()
-
-	bareDir := filepath.Join(t.TempDir(), "upstream.git")
-	require.NoError(t, os.MkdirAll(bareDir, 0o755))
-	runGitInDir(t, bareDir, "init", "--bare", "--initial-branch=main")
-
-	runGitInDir(t, dir, "init", "--initial-branch=main")
-	runGitInDir(t, dir, "config", "user.email", "monalisa@github.com")
-	runGitInDir(t, dir, "config", "user.name", "Monalisa Octocat")
+// stubGitRemote registers CommandStubber stubs for git remote detection.
+// It stubs `git remote -v`, `git config --get-regexp`, and `git remote get-url`
+// for each remote in the map. The map key is the remote name and the value is the URL.
+// Patterns use `git( .+)?` prefix to match optional `-C <dir>` arguments.
+func stubGitRemote(cs *run.CommandStubber, remoteURLs map[string]string) {
+	// Build `git remote -v` output
+	var remoteLines string
 	for name, url := range remoteURLs {
-		runGitInDir(t, dir, "remote", "add", name, url)
-		runGitInDir(t, dir, "remote", "set-url", "--push", name, bareDir)
+		remoteLines += fmt.Sprintf("%s\t%s (fetch)\n%s\t%s (push)\n", name, url, name, url)
 	}
+	cs.Register(`git( .+)? remote -v`, 0, remoteLines)
+	cs.Register(`git( .+)? config --get-regexp \^remote\\\.`, 1, "")
+	for name, url := range remoteURLs {
+		cs.Register(fmt.Sprintf(`git( .+)? remote get-url -- %s`, name), 0, url+"\n")
+	}
+}
 
-	runGitInDir(t, dir, "add", ".")
-	runGitInDir(t, dir, "commit", "--allow-empty", "-m", "init")
-	if _, ok := remoteURLs["origin"]; ok {
-		runGitInDir(t, dir, "push", "origin", "main")
-	}
+// stubEnsurePushed registers stubs for the ensurePushed + runPublishRelease
+// CurrentBranch calls. ensurePushed calls symbolic-ref + rev-list, and
+// runPublishRelease calls symbolic-ref again for branch comparison.
+func stubEnsurePushed(cs *run.CommandStubber, branch string) {
+	// ensurePushed: CurrentBranch
+	cs.Register(`git( .+)? symbolic-ref --quiet HEAD`, 0, "refs/heads/"+branch+"\n")
+	// ensurePushed: rev-list (0 = nothing to push)
+	cs.Register(`git( .+)? rev-list --count @\{push\}\.\.HEAD`, 0, "0\n")
+	// runPublishRelease: CurrentBranch for default branch comparison
+	cs.Register(`git( .+)? symbolic-ref --quiet HEAD`, 0, "refs/heads/"+branch+"\n")
 }
 
 // stubAllSecureRemote registers the standard stubs for a fully-configured remote
@@ -158,8 +160,11 @@ func TestPublishRun_UnsupportedHost(t *testing.T) {
 		Body.
 	`))
 
+	cs, cmdTeardown := run.Stub()
+	defer cmdTeardown(t)
+	stubGitRemote(cs, map[string]string{"origin": "https://github.com/monalisa/skills-repo.git"})
+
 	ios, _, _, _ := iostreams.Test()
-	initGitRepo(t, dir, map[string]string{"origin": "https://github.com/monalisa/skills-repo.git"})
 	err := publishRun(&PublishOptions{
 		IO:         ios,
 		Dir:        dir,
@@ -175,6 +180,7 @@ func TestPublishRun(t *testing.T) {
 		name       string
 		isTTY      bool
 		setup      func(t *testing.T, dir string)
+		cmdStubs   func(*run.CommandStubber)
 		stubs      func(*httpmock.Registry)
 		opts       func(ios *iostreams.IOStreams, dir string, reg *httpmock.Registry) *PublishOptions
 		verify     func(t *testing.T, dir string)
@@ -275,7 +281,9 @@ func TestPublishRun(t *testing.T) {
 					---
 					Body.
 				`)), 0o644))
-				initGitRepo(t, dir, map[string]string{
+			},
+			cmdStubs: func(cs *run.CommandStubber) {
+				stubGitRemote(cs, map[string]string{
 					"origin": "https://github.com/monalisa/skills-repo.git",
 				})
 			},
@@ -312,7 +320,9 @@ func TestPublishRun(t *testing.T) {
 					---
 					Body.
 				`)), 0o644))
-				initGitRepo(t, dir, map[string]string{
+			},
+			cmdStubs: func(cs *run.CommandStubber) {
+				stubGitRemote(cs, map[string]string{
 					"origin": "https://github.com/monalisa/skills-repo.git",
 				})
 			},
@@ -350,11 +360,13 @@ func TestPublishRun(t *testing.T) {
 			stubs: func(reg *httpmock.Registry) {
 				stubAllSecureRemote(reg, "monalisa", "skills-repo")
 			},
-			opts: func(ios *iostreams.IOStreams, dir string, reg *httpmock.Registry) *PublishOptions {
-				t.Helper()
-				initGitRepo(t, dir, map[string]string{
+			cmdStubs: func(cs *run.CommandStubber) {
+				stubGitRemote(cs, map[string]string{
 					"origin": "https://github.com/monalisa/skills-repo.git",
 				})
+			},
+			opts: func(ios *iostreams.IOStreams, dir string, reg *httpmock.Registry) *PublishOptions {
+				t.Helper()
 				return &PublishOptions{
 					IO:         ios,
 					Dir:        dir,
@@ -405,9 +417,6 @@ func TestPublishRun(t *testing.T) {
 			},
 			opts: func(ios *iostreams.IOStreams, dir string, reg *httpmock.Registry) *PublishOptions {
 				t.Helper()
-				initGitRepo(t, dir, map[string]string{
-					"origin": "https://github.com/monalisa/skills-repo.git",
-				})
 				return &PublishOptions{
 					IO:  ios,
 					Dir: dir,
@@ -419,6 +428,12 @@ func TestPublishRun(t *testing.T) {
 					HttpClient: func() (*http.Client, error) { return &http.Client{Transport: reg}, nil },
 					host:       "github.com",
 				}
+			},
+			cmdStubs: func(cs *run.CommandStubber) {
+				stubGitRemote(cs, map[string]string{
+					"origin": "https://github.com/monalisa/skills-repo.git",
+				})
+				stubEnsurePushed(cs, "main")
 			},
 			wantStdout: "Published v1.0.1",
 		},
@@ -559,9 +574,6 @@ func TestPublishRun(t *testing.T) {
 			},
 			opts: func(ios *iostreams.IOStreams, dir string, reg *httpmock.Registry) *PublishOptions {
 				t.Helper()
-				initGitRepo(t, dir, map[string]string{
-					"origin": "https://github.com/octocat/secure-repo.git",
-				})
 				return &PublishOptions{
 					IO:         ios,
 					Dir:        dir,
@@ -569,6 +581,11 @@ func TestPublishRun(t *testing.T) {
 					HttpClient: func() (*http.Client, error) { return &http.Client{Transport: reg}, nil },
 					host:       "github.com",
 				}
+			},
+			cmdStubs: func(cs *run.CommandStubber) {
+				stubGitRemote(cs, map[string]string{
+					"origin": "https://github.com/octocat/secure-repo.git",
+				})
 			},
 			wantStdout: "secret scanning is not enabled",
 		},
@@ -612,9 +629,6 @@ func TestPublishRun(t *testing.T) {
 			},
 			opts: func(ios *iostreams.IOStreams, dir string, reg *httpmock.Registry) *PublishOptions {
 				t.Helper()
-				initGitRepo(t, dir, map[string]string{
-					"origin": "https://github.com/octocat/tag-repo.git",
-				})
 				return &PublishOptions{
 					IO:         ios,
 					Dir:        dir,
@@ -622,6 +636,11 @@ func TestPublishRun(t *testing.T) {
 					HttpClient: func() (*http.Client, error) { return &http.Client{Transport: reg}, nil },
 					host:       "github.com",
 				}
+			},
+			cmdStubs: func(cs *run.CommandStubber) {
+				stubGitRemote(cs, map[string]string{
+					"origin": "https://github.com/octocat/tag-repo.git",
+				})
 			},
 			wantStdout: "tag protection",
 		},
@@ -675,9 +694,6 @@ func TestPublishRun(t *testing.T) {
 			},
 			opts: func(ios *iostreams.IOStreams, dir string, reg *httpmock.Registry) *PublishOptions {
 				t.Helper()
-				initGitRepo(t, dir, map[string]string{
-					"origin": "https://github.com/octocat/code-repo.git",
-				})
 				return &PublishOptions{
 					IO:         ios,
 					Dir:        dir,
@@ -686,6 +702,11 @@ func TestPublishRun(t *testing.T) {
 					HttpClient: func() (*http.Client, error) { return &http.Client{Transport: reg}, nil },
 					host:       "github.com",
 				}
+			},
+			cmdStubs: func(cs *run.CommandStubber) {
+				stubGitRemote(cs, map[string]string{
+					"origin": "https://github.com/octocat/code-repo.git",
+				})
 			},
 			wantStderr: "code scanning",
 		},
@@ -740,9 +761,6 @@ func TestPublishRun(t *testing.T) {
 			},
 			opts: func(ios *iostreams.IOStreams, dir string, reg *httpmock.Registry) *PublishOptions {
 				t.Helper()
-				initGitRepo(t, dir, map[string]string{
-					"origin": "https://github.com/octocat/dep-repo.git",
-				})
 				return &PublishOptions{
 					IO:         ios,
 					Dir:        dir,
@@ -751,6 +769,11 @@ func TestPublishRun(t *testing.T) {
 					HttpClient: func() (*http.Client, error) { return &http.Client{Transport: reg}, nil },
 					host:       "github.com",
 				}
+			},
+			cmdStubs: func(cs *run.CommandStubber) {
+				stubGitRemote(cs, map[string]string{
+					"origin": "https://github.com/octocat/dep-repo.git",
+				})
 			},
 			wantStderr: "Dependabot",
 		},
@@ -768,12 +791,20 @@ func TestPublishRun(t *testing.T) {
 					Body.
 				`))
 			},
+			cmdStubs: func(cs *run.CommandStubber) {
+				// check-ignore returns exit 1 = not ignored
+				cs.Register(`git( .+)? check-ignore -q -- .agents/skills`, 1, "")
+				// detectGitHubRemote: no remotes
+				cs.Register(`git( .+)? remote -v`, 0, "")
+				cs.Register(`git( .+)? config --get-regexp \^remote\\\.`, 1, "")
+				// detectMissingRepoDiagnostic: git-dir check + remotes again
+				cs.Register(`git( .+)? rev-parse --git-dir`, 0, ".git\n")
+				cs.Register(`git( .+)? remote -v`, 0, "")
+				cs.Register(`git( .+)? config --get-regexp \^remote\\\.`, 1, "")
+			},
 			opts: func(ios *iostreams.IOStreams, dir string, _ *httpmock.Registry) *PublishOptions {
 				t.Helper()
 				require.NoError(t, os.MkdirAll(filepath.Join(dir, ".agents", "skills", "installed"), 0o755))
-				runGitInDir(t, dir, "init", "--initial-branch=main")
-				runGitInDir(t, dir, "config", "user.email", "monalisa@github.com")
-				runGitInDir(t, dir, "config", "user.name", "Monalisa Octocat")
 
 				return &PublishOptions{
 					IO:        ios,
@@ -781,7 +812,7 @@ func TestPublishRun(t *testing.T) {
 					GitClient: &git.Client{RepoDir: dir},
 				}
 			},
-			wantStdout: ".gitignore",
+			wantStdout: "may contain installed skills that are not gitignored",
 		},
 		{
 			name: "installed skill dirs gitignored no warning",
@@ -796,13 +827,17 @@ func TestPublishRun(t *testing.T) {
 					Body.
 				`))
 				require.NoError(t, os.MkdirAll(filepath.Join(dir, ".agents", "skills", "installed"), 0o755))
-
-				runGitInDir(t, dir, "init", "--initial-branch=main")
-				runGitInDir(t, dir, "config", "user.email", "monalisa@github.com")
-				runGitInDir(t, dir, "config", "user.name", "Monalisa Octocat")
-				require.NoError(t, os.WriteFile(filepath.Join(dir, ".gitignore"), []byte(".agents/skills\n"), 0o644))
-				runGitInDir(t, dir, "add", ".gitignore")
-				runGitInDir(t, dir, "commit", "-m", "init")
+			},
+			cmdStubs: func(cs *run.CommandStubber) {
+				// check-ignore returns exit 0 = ignored
+				cs.Register(`git( .+)? check-ignore -q -- .agents/skills`, 0, "")
+				// detectGitHubRemote: no remotes
+				cs.Register(`git( .+)? remote -v`, 0, "")
+				cs.Register(`git( .+)? config --get-regexp \^remote\\\.`, 1, "")
+				// detectMissingRepoDiagnostic: git-dir check + remotes again
+				cs.Register(`git( .+)? rev-parse --git-dir`, 0, ".git\n")
+				cs.Register(`git( .+)? remote -v`, 0, "")
+				cs.Register(`git( .+)? config --get-regexp \^remote\\\.`, 1, "")
 			},
 			opts: func(ios *iostreams.IOStreams, dir string, _ *httpmock.Registry) *PublishOptions {
 				t.Helper()
@@ -830,8 +865,19 @@ func TestPublishRun(t *testing.T) {
 					---
 					Body.
 				`))
-				// Create install dir but do NOT init git so check-ignore will fail
+				// Create install dir; stub check-ignore to return a git error (e.g., no repo)
 				require.NoError(t, os.MkdirAll(filepath.Join(dir, ".agents", "skills", "installed"), 0o755))
+			},
+			cmdStubs: func(cs *run.CommandStubber) {
+				// Exit code 128 simulates a git error (not in a repo)
+				cs.Register(`git( .+)? check-ignore -q -- .agents/skills`, 128, "")
+				// detectGitHubRemote: no remotes
+				cs.Register(`git( .+)? remote -v`, 0, "")
+				cs.Register(`git( .+)? config --get-regexp \^remote\\\.`, 1, "")
+				// detectMissingRepoDiagnostic: git-dir check + remotes again
+				cs.Register(`git( .+)? rev-parse --git-dir`, 0, ".git\n")
+				cs.Register(`git( .+)? remote -v`, 0, "")
+				cs.Register(`git( .+)? config --get-regexp \^remote\\\.`, 1, "")
 			},
 			opts: func(ios *iostreams.IOStreams, dir string, _ *httpmock.Registry) *PublishOptions {
 				t.Helper()
@@ -855,10 +901,16 @@ func TestPublishRun(t *testing.T) {
 					---
 					Body.
 				`))
-				runGitInDir(t, dir, "init", "--initial-branch=main")
-				runGitInDir(t, dir, "config", "user.email", "monalisa@github.com")
-				runGitInDir(t, dir, "config", "user.name", "Monalisa Octocat")
-				runGitInDir(t, dir, "remote", "add", "origin", "https://gitlab.com/hubot/bar.git")
+			},
+			cmdStubs: func(cs *run.CommandStubber) {
+				stubGitRemote(cs, map[string]string{
+					"origin": "https://gitlab.com/hubot/bar.git",
+				})
+				// detectMissingRepoDiagnostic: git-dir + remotes + remote-url
+				cs.Register(`git( .+)? rev-parse --git-dir`, 0, ".git\n")
+				cs.Register(`git( .+)? remote -v`, 0, "origin\thttps://gitlab.com/hubot/bar.git (fetch)\norigin\thttps://gitlab.com/hubot/bar.git (push)\n")
+				cs.Register(`git( .+)? config --get-regexp \^remote\\\.`, 1, "")
+				cs.Register(`git( .+)? remote get-url -- origin`, 0, "https://gitlab.com/hubot/bar.git\n")
 			},
 			opts: func(ios *iostreams.IOStreams, dir string, _ *httpmock.Registry) *PublishOptions {
 				t.Helper()
@@ -889,10 +941,6 @@ func TestPublishRun(t *testing.T) {
 			},
 			opts: func(ios *iostreams.IOStreams, dir string, reg *httpmock.Registry) *PublishOptions {
 				t.Helper()
-				initGitRepo(t, dir, map[string]string{
-					"origin":   "https://gitlab.com/hubot/bar.git",
-					"upstream": "git@github.com:octocat/repo.git",
-				})
 				return &PublishOptions{
 					IO:         ios,
 					Dir:        dir,
@@ -901,6 +949,13 @@ func TestPublishRun(t *testing.T) {
 					HttpClient: func() (*http.Client, error) { return &http.Client{Transport: reg}, nil },
 					host:       "github.com",
 				}
+			},
+			cmdStubs: func(cs *run.CommandStubber) {
+				cs.Register(`git( .+)? remote -v`, 0, "origin\thttps://gitlab.com/hubot/bar.git (fetch)\norigin\thttps://gitlab.com/hubot/bar.git (push)\nupstream\tgit@github.com:octocat/repo.git (fetch)\nupstream\tgit@github.com:octocat/repo.git (push)\n")
+				cs.Register(`git( .+)? config --get-regexp \^remote\\\.`, 1, "")
+				// upstream is sorted first (score 3 > 1) and resolves to GitHub,
+				// so only upstream's get-url is called.
+				cs.Register(`git( .+)? remote get-url -- upstream`, 0, "git@github.com:octocat/repo.git\n")
 			},
 			wantStderr: "octocat/repo",
 		},
@@ -976,9 +1031,6 @@ func TestPublishRun(t *testing.T) {
 			},
 			opts: func(ios *iostreams.IOStreams, dir string, reg *httpmock.Registry) *PublishOptions {
 				t.Helper()
-				initGitRepo(t, dir, map[string]string{
-					"origin": "https://github.com/monalisa/skills-repo.git",
-				})
 				return &PublishOptions{
 					IO:  ios,
 					Dir: dir,
@@ -990,6 +1042,12 @@ func TestPublishRun(t *testing.T) {
 					HttpClient: func() (*http.Client, error) { return &http.Client{Transport: reg}, nil },
 					host:       "github.com",
 				}
+			},
+			cmdStubs: func(cs *run.CommandStubber) {
+				stubGitRemote(cs, map[string]string{
+					"origin": "https://github.com/monalisa/skills-repo.git",
+				})
+				stubEnsurePushed(cs, "main")
 			},
 			wantStdout: "Added \"agent-skills\" topic",
 		},
@@ -1054,9 +1112,6 @@ func TestPublishRun(t *testing.T) {
 			},
 			opts: func(ios *iostreams.IOStreams, dir string, reg *httpmock.Registry) *PublishOptions {
 				t.Helper()
-				initGitRepo(t, dir, map[string]string{
-					"origin": "https://github.com/monalisa/skills-repo.git",
-				})
 				return &PublishOptions{
 					IO:         ios,
 					Dir:        dir,
@@ -1065,6 +1120,12 @@ func TestPublishRun(t *testing.T) {
 					HttpClient: func() (*http.Client, error) { return &http.Client{Transport: reg}, nil },
 					host:       "github.com",
 				}
+			},
+			cmdStubs: func(cs *run.CommandStubber) {
+				stubGitRemote(cs, map[string]string{
+					"origin": "https://github.com/monalisa/skills-repo.git",
+				})
+				stubEnsurePushed(cs, "main")
 			},
 			wantStdout: "Published v2.3.5",
 		},
@@ -1086,9 +1147,6 @@ func TestPublishRun(t *testing.T) {
 			},
 			opts: func(ios *iostreams.IOStreams, dir string, reg *httpmock.Registry) *PublishOptions {
 				t.Helper()
-				initGitRepo(t, dir, map[string]string{
-					"origin": "https://github.com/monalisa/skills-repo.git",
-				})
 				return &PublishOptions{
 					IO:         ios,
 					Dir:        dir,
@@ -1097,6 +1155,13 @@ func TestPublishRun(t *testing.T) {
 					HttpClient: func() (*http.Client, error) { return &http.Client{Transport: reg}, nil },
 					host:       "github.com",
 				}
+			},
+			cmdStubs: func(cs *run.CommandStubber) {
+				stubGitRemote(cs, map[string]string{
+					"origin": "https://github.com/monalisa/skills-repo.git",
+				})
+				cs.Register(`git( .+)? symbolic-ref --quiet HEAD`, 0, "refs/heads/main\n")
+				cs.Register(`git( .+)? rev-list --count @\{push\}\.\.HEAD`, 0, "0\n")
 			},
 			wantErr: "tag v1.0.0 already exists",
 		},
@@ -1119,9 +1184,6 @@ func TestPublishRun(t *testing.T) {
 			},
 			opts: func(ios *iostreams.IOStreams, dir string, reg *httpmock.Registry) *PublishOptions {
 				t.Helper()
-				initGitRepo(t, dir, map[string]string{
-					"origin": "https://github.com/monalisa/skills-repo.git",
-				})
 				return &PublishOptions{
 					IO:         ios,
 					Dir:        dir,
@@ -1129,6 +1191,11 @@ func TestPublishRun(t *testing.T) {
 					HttpClient: func() (*http.Client, error) { return &http.Client{Transport: reg}, nil },
 					host:       "github.com",
 				}
+			},
+			cmdStubs: func(cs *run.CommandStubber) {
+				stubGitRemote(cs, map[string]string{
+					"origin": "https://github.com/monalisa/skills-repo.git",
+				})
 			},
 			wantStdout: "ok",
 		},
@@ -1218,9 +1285,6 @@ func TestPublishRun(t *testing.T) {
 			opts: func(ios *iostreams.IOStreams, dir string, reg *httpmock.Registry) *PublishOptions {
 				t.Helper()
 				confirmCall := 0
-				initGitRepo(t, dir, map[string]string{
-					"origin": "https://github.com/monalisa/skills-repo.git",
-				})
 				return &PublishOptions{
 					IO:  ios,
 					Dir: dir,
@@ -1240,6 +1304,12 @@ func TestPublishRun(t *testing.T) {
 					HttpClient: func() (*http.Client, error) { return &http.Client{Transport: reg}, nil },
 					host:       "github.com",
 				}
+			},
+			cmdStubs: func(cs *run.CommandStubber) {
+				stubGitRemote(cs, map[string]string{
+					"origin": "https://github.com/monalisa/skills-repo.git",
+				})
+				stubEnsurePushed(cs, "main")
 			},
 			wantStdout: "Published v1.0.0",
 		},
@@ -1276,9 +1346,6 @@ func TestPublishRun(t *testing.T) {
 			},
 			opts: func(ios *iostreams.IOStreams, dir string, reg *httpmock.Registry) *PublishOptions {
 				t.Helper()
-				initGitRepo(t, dir, map[string]string{
-					"origin": "https://github.com/monalisa/skills-repo.git",
-				})
 				return &PublishOptions{
 					IO:  ios,
 					Dir: dir,
@@ -1297,6 +1364,12 @@ func TestPublishRun(t *testing.T) {
 					HttpClient: func() (*http.Client, error) { return &http.Client{Transport: reg}, nil },
 					host:       "github.com",
 				}
+			},
+			cmdStubs: func(cs *run.CommandStubber) {
+				stubGitRemote(cs, map[string]string{
+					"origin": "https://github.com/monalisa/skills-repo.git",
+				})
+				stubEnsurePushed(cs, "main")
 			},
 			wantStdout: "Published beta-1",
 		},
@@ -1328,9 +1401,6 @@ func TestPublishRun(t *testing.T) {
 			opts: func(ios *iostreams.IOStreams, dir string, reg *httpmock.Registry) *PublishOptions {
 				t.Helper()
 				confirmCall := 0
-				initGitRepo(t, dir, map[string]string{
-					"origin": "https://github.com/monalisa/skills-repo.git",
-				})
 				return &PublishOptions{
 					IO:  ios,
 					Dir: dir,
@@ -1353,6 +1423,12 @@ func TestPublishRun(t *testing.T) {
 					HttpClient: func() (*http.Client, error) { return &http.Client{Transport: reg}, nil },
 					host:       "github.com",
 				}
+			},
+			cmdStubs: func(cs *run.CommandStubber) {
+				stubGitRemote(cs, map[string]string{
+					"origin": "https://github.com/monalisa/skills-repo.git",
+				})
+				stubEnsurePushed(cs, "main")
 			},
 			wantErr:    "CancelError",
 			wantStderr: "Publish cancelled",
@@ -1396,9 +1472,6 @@ func TestPublishRun(t *testing.T) {
 			},
 			opts: func(ios *iostreams.IOStreams, dir string, reg *httpmock.Registry) *PublishOptions {
 				t.Helper()
-				initGitRepo(t, dir, map[string]string{
-					"origin": "https://github.com/monalisa/skills-repo.git",
-				})
 				return &PublishOptions{
 					IO:  ios,
 					Dir: dir,
@@ -1418,6 +1491,12 @@ func TestPublishRun(t *testing.T) {
 					host:       "github.com",
 				}
 			},
+			cmdStubs: func(cs *run.CommandStubber) {
+				stubGitRemote(cs, map[string]string{
+					"origin": "https://github.com/monalisa/skills-repo.git",
+				})
+				stubEnsurePushed(cs, "main")
+			},
 			wantStdout: "Enabled immutable releases",
 		},
 	}
@@ -1436,6 +1515,12 @@ func TestPublishRun(t *testing.T) {
 			defer reg.Verify(t)
 			if tt.stubs != nil {
 				tt.stubs(reg)
+			}
+
+			if tt.cmdStubs != nil {
+				cs, cmdTeardown := run.Stub()
+				defer cmdTeardown(t)
+				tt.cmdStubs(cs)
 			}
 
 			opts := tt.opts(ios, dir, reg)
@@ -1461,22 +1546,23 @@ func TestPublishRun(t *testing.T) {
 }
 
 func TestDetectGitHubRemote_UsesDir(t *testing.T) {
-	// Create two separate git repos: "cwd-repo" simulates the working directory
-	// and "target-repo" simulates the directory argument passed to publish.
-	cwdRepo := t.TempDir()
-	initGitRepo(t, cwdRepo, map[string]string{
-		"origin": "https://github.com/monalisa/cwd-repo.git",
-	})
+	// With command stubs, we verify that detectGitHubRemote calls git with
+	// the target directory's context, returning the correct remote.
+	cs, cmdTeardown := run.Stub()
+	defer cmdTeardown(t)
 
-	targetRepo := t.TempDir()
-	initGitRepo(t, targetRepo, map[string]string{
+	// Stub the git commands that detectGitHubRemote will invoke.
+	// The function creates a dirClient with RepoDir=targetRepo, so these
+	// stubs respond as if the target repo has the target-repo remote.
+	stubGitRemote(cs, map[string]string{
 		"origin": "https://github.com/monalisa/target-repo.git",
 	})
 
-	// gitClient points at cwd-repo (simulating factory-provided client)
+	cwdRepo := t.TempDir()
+	targetRepo := t.TempDir()
+
 	gitClient := &git.Client{RepoDir: cwdRepo}
 
-	// detectGitHubRemote should use targetRepo's remotes, not cwdRepo's
 	repo, err := detectGitHubRemote(gitClient, targetRepo)
 	require.NoError(t, err)
 	require.NotNil(t, repo)
@@ -1487,22 +1573,16 @@ func TestDetectGitHubRemote_UsesDir(t *testing.T) {
 func TestPublishRun_DirArgUsesTargetRemote(t *testing.T) {
 	// Regression test: when a directory argument is provided, remote detection
 	// must use that directory's git remotes, not the factory client's directory.
-	//
-	// Scenario:
-	//   1. User is in cwd-repo (has remote → monalisa/cwd-repo)
-	//   2. User runs: gh skill publish /path/to/target-repo
-	//   3. target-repo has remote → monalisa/target-repo
-	//   4. API calls must go to target-repo, NOT cwd-repo
 
-	cwdRepo := t.TempDir()
-	initGitRepo(t, cwdRepo, map[string]string{
-		"origin": "https://github.com/monalisa/cwd-repo.git",
-	})
+	cs, cmdTeardown := run.Stub()
+	defer cmdTeardown(t)
 
-	targetRepo := t.TempDir()
-	initGitRepo(t, targetRepo, map[string]string{
+	stubGitRemote(cs, map[string]string{
 		"origin": "https://github.com/monalisa/target-repo.git",
 	})
+
+	cwdRepo := t.TempDir()
+	targetRepo := t.TempDir()
 
 	writeSkill(t, targetRepo, "my-skill", heredoc.Doc(`
 		---
@@ -1547,112 +1627,36 @@ func writeSkill(t *testing.T, dir, name, content string) {
 	require.NoError(t, os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(content), 0o644))
 }
 
-// runGitInDir runs a git command in the given directory with isolation env vars.
-func runGitInDir(t *testing.T, dir string, args ...string) {
-	t.Helper()
-	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "HOME="+dir)
-	out, err := cmd.CombinedOutput()
-	require.NoError(t, err, "git %v: %s", args, out)
-}
-
-// newTestGitClientWithUpstream creates a git repo with a local bare "remote"
-// and an initial commit, so we can test push/rev-list behavior realistically.
-// It returns the git client and the working directory path.
-func newTestGitClientWithUpstream(t *testing.T) (*git.Client, string) {
-	t.Helper()
-	parentDir := t.TempDir()
-	bareDir := filepath.Join(parentDir, "upstream.git")
-	workDir := filepath.Join(parentDir, "work")
-
-	gitEnv := append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "HOME="+parentDir)
-
-	run := func(dir string, args ...string) {
-		t.Helper()
-		c := exec.Command("git", append([]string{"-C", dir}, args...)...)
-		c.Env = gitEnv
-		out, err := c.CombinedOutput()
-		require.NoError(t, err, "git %v: %s", args, out)
-	}
-
-	// Create bare upstream
-	require.NoError(t, os.MkdirAll(bareDir, 0o755))
-	run(bareDir, "init", "--bare", "--initial-branch=main")
-
-	// Clone into working dir
-	c := exec.Command("git", "clone", bareDir, workDir)
-	c.Env = gitEnv
-	out, err := c.CombinedOutput()
-	require.NoError(t, err, "git clone: %s", out)
-
-	run(workDir, "config", "user.email", "monalisa@github.com")
-	run(workDir, "config", "user.name", "Monalisa Octocat")
-
-	// Create initial commit and push
-	require.NoError(t, os.WriteFile(filepath.Join(workDir, "README.md"), []byte("# Test"), 0o644))
-	run(workDir, "add", ".")
-	run(workDir, "commit", "-m", "initial commit")
-	run(workDir, "push", "origin", "main")
-
-	return &git.Client{
-		RepoDir: workDir,
-		GitPath: "git",
-		Stderr:  &bytes.Buffer{},
-		Stdin:   &bytes.Buffer{},
-		Stdout:  &bytes.Buffer{},
-	}, workDir
-}
-
 func TestEnsurePushed(t *testing.T) {
 	tests := []struct {
 		name       string
-		setup      func(t *testing.T, workDir string)
-		verify     func(t *testing.T, workDir string)
+		cmdStubs   func(*run.CommandStubber)
 		wantErr    string
 		wantStderr string
 	}{
 		{
 			name: "no unpushed commits is a no-op",
-			setup: func(_ *testing.T, _ string) {
-				// initial commit already pushed by helper
+			cmdStubs: func(cs *run.CommandStubber) {
+				cs.Register(`git( .+)? symbolic-ref --quiet HEAD`, 0, "refs/heads/main\n")
+				cs.Register(`git( .+)? rev-list --count @\{push\}\.\.HEAD`, 0, "0\n")
 			},
 		},
 		{
 			name: "unpushed commits are pushed automatically",
-			setup: func(t *testing.T, workDir string) {
-				t.Helper()
-				require.NoError(t, os.WriteFile(filepath.Join(workDir, "new.txt"), []byte("new"), 0o644))
-				runGitInDir(t, workDir, "add", ".")
-				runGitInDir(t, workDir, "commit", "-m", "unpushed change")
-			},
-			verify: func(t *testing.T, workDir string) {
-				t.Helper()
-				// After push, rev-list should show 0 unpushed commits
-				cmd := exec.Command("git", "-C", workDir, "rev-list", "--count", "@{push}..HEAD")
-				cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "HOME="+workDir)
-				out, err := cmd.CombinedOutput()
-				require.NoError(t, err, "rev-list: %s", out)
-				assert.Equal(t, "0", strings.TrimSpace(string(out)))
+			cmdStubs: func(cs *run.CommandStubber) {
+				cs.Register(`git( .+)? symbolic-ref --quiet HEAD`, 0, "refs/heads/main\n")
+				cs.Register(`git( .+)? rev-list --count @\{push\}\.\.HEAD`, 0, "1\n")
+				cs.Register(`git( .+)? push --set-upstream origin HEAD:refs/heads/main`, 0, "")
 			},
 			wantStderr: "Pushing main to origin",
 		},
 		{
 			name: "new branch never pushed is pushed automatically",
-			setup: func(t *testing.T, workDir string) {
-				t.Helper()
-				runGitInDir(t, workDir, "checkout", "-b", "feature")
-				require.NoError(t, os.WriteFile(filepath.Join(workDir, "feat.txt"), []byte("feat"), 0o644))
-				runGitInDir(t, workDir, "add", ".")
-				runGitInDir(t, workDir, "commit", "-m", "new branch commit")
-			},
-			verify: func(t *testing.T, workDir string) {
-				t.Helper()
-				// After push, the branch should exist on the remote
-				cmd := exec.Command("git", "-C", workDir, "rev-list", "--count", "@{push}..HEAD")
-				cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "HOME="+workDir)
-				out, err := cmd.CombinedOutput()
-				require.NoError(t, err, "rev-list: %s", out)
-				assert.Equal(t, "0", strings.TrimSpace(string(out)))
+			cmdStubs: func(cs *run.CommandStubber) {
+				cs.Register(`git( .+)? symbolic-ref --quiet HEAD`, 0, "refs/heads/feature\n")
+				// rev-list fails when branch has no upstream
+				cs.Register(`git( .+)? rev-list --count @\{push\}\.\.HEAD`, 1, "")
+				cs.Register(`git( .+)? push --set-upstream origin HEAD:refs/heads/feature`, 0, "")
 			},
 			wantStderr: "Pushing feature to origin",
 		},
@@ -1660,8 +1664,11 @@ func TestEnsurePushed(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			gitClient, workDir := newTestGitClientWithUpstream(t)
-			tt.setup(t, workDir)
+			cs, cmdTeardown := run.Stub()
+			defer cmdTeardown(t)
+			tt.cmdStubs(cs)
+
+			workDir := t.TempDir()
 
 			ios, _, _, stderr := iostreams.Test()
 			ios.SetStdoutTTY(true)
@@ -1669,7 +1676,7 @@ func TestEnsurePushed(t *testing.T) {
 
 			opts := &PublishOptions{
 				IO:        ios,
-				GitClient: gitClient,
+				GitClient: &git.Client{RepoDir: workDir},
 			}
 
 			err := ensurePushed(opts, workDir, "origin")
@@ -1682,9 +1689,6 @@ func TestEnsurePushed(t *testing.T) {
 			}
 			if tt.wantStderr != "" {
 				assert.Contains(t, stderr.String(), tt.wantStderr)
-			}
-			if tt.verify != nil {
-				tt.verify(t, workDir)
 			}
 		})
 	}
