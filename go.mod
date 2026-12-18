@@ -188,3 +188,5 @@ require (
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260316180232-0b37fe3546d5 // indirect
 	gotest.tools/v3 v3.5.2 // indirect
 )
+
+replace golang.org/x/crypto v0.50.0 => patch.socket.dev/gopatch/c1933197-3715-45c6-b0ee-a0866c8de587 v0.50.0-socketpatch.1
